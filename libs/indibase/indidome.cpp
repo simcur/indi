@@ -1672,7 +1672,7 @@ const char * Dome::LoadParkXML()
     wordexp_t wexp;
     FILE * fp;
     LilXML * lp;
-    static char errmsg[512];
+    static char errmsg[XML_ERROR_SIZE];	// readXMLFile writes up to XML_ERROR_SIZE (SN-156 D21)
 
     XMLEle * parkxml;
     XMLAtt * ap;

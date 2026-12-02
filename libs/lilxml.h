@@ -65,6 +65,11 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110 - 1301  USA
 
 #include <stdio.h>
 
+/* Size of the error buffer the parser writes to. Every caller's buffer must be at least this
+ * large; the parser never writes more, whatever the server sends (SN-156 D21, from upstream). */
+#define XML_ERROR_SIZE 1024
+
+
 #ifdef __cplusplus
 extern "C" {
 #endif

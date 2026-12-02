@@ -527,7 +527,7 @@ void SkywatcherAltAzSimple::UpdateScopeConfigSwitch()
     XMLEle *CurrentXmlNode = nullptr;
     XMLAtt *Ap             = nullptr;
     bool DeviceFound       = false;
-    char ErrMsg[512];
+    char ErrMsg[XML_ERROR_SIZE];	// readXMLFile writes up to XML_ERROR_SIZE (SN-156 D21)
 
     RootXmlNode = readXMLFile(FilePtr, XmlHandle, ErrMsg);
     delLilXML(XmlHandle);

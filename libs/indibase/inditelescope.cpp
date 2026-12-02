@@ -1956,7 +1956,7 @@ const char *Telescope::LoadParkXML()
     wordexp_t wexp;
     FILE *fp = nullptr;
     LilXML *lp = nullptr;
-    static char errmsg[512];
+    static char errmsg[XML_ERROR_SIZE];	// readXMLFile writes up to XML_ERROR_SIZE (SN-156 D21)
 
     XMLEle *parkxml = nullptr;
     XMLAtt *ap = nullptr;
@@ -2087,7 +2087,7 @@ bool Telescope::PurgeParkData()
     wordexp_t wexp;
     FILE *fp = nullptr;
     LilXML *lp = nullptr;
-    static char errmsg[512];
+    static char errmsg[XML_ERROR_SIZE];	// readXMLFile writes up to XML_ERROR_SIZE (SN-156 D21)
 
     XMLEle *parkxml = nullptr;
     XMLAtt *ap = nullptr;
@@ -2653,7 +2653,7 @@ bool Telescope::LoadScopeConfig()
     XMLEle *CurrentXmlNode = nullptr;
     XMLAtt *Ap             = nullptr;
     bool DeviceFound       = false;
-    char ErrMsg[512];
+    char ErrMsg[XML_ERROR_SIZE];	// readXMLFile writes up to XML_ERROR_SIZE (SN-156 D21)
 
     RootXmlNode = readXMLFile(FilePtr, XmlHandle, ErrMsg);
     fclose(FilePtr);
@@ -2793,7 +2793,7 @@ bool Telescope::HasDefaultScopeConfig()
     XMLEle *CurrentXmlNode = nullptr;
     XMLAtt *Ap             = nullptr;
     bool DeviceFound       = false;
-    char ErrMsg[512];
+    char ErrMsg[XML_ERROR_SIZE];	// readXMLFile writes up to XML_ERROR_SIZE (SN-156 D21)
 
     RootXmlNode = readXMLFile(FilePtr, XmlHandle, ErrMsg);
     fclose(FilePtr);
@@ -2881,7 +2881,7 @@ bool Telescope::UpdateScopeConfig()
     XMLEle *RootXmlNode = nullptr;
     XMLAtt *Ap          = nullptr;
     bool DeviceFound    = false;
-    char ErrMsg[512];
+    char ErrMsg[XML_ERROR_SIZE];	// readXMLFile writes up to XML_ERROR_SIZE (SN-156 D21)
 
     RootXmlNode = readXMLFile(FilePtr, XmlHandle, ErrMsg);
     delLilXML(XmlHandle);

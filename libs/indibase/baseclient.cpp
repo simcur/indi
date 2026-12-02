@@ -167,6 +167,9 @@ bool BaseClientPrivate::connect()
         if (!hp)
         {
             perror("gethostbyname");
+#ifdef _WINDOWS
+            WSACleanup();
+#endif
             return false;
         }
 
@@ -190,6 +193,17 @@ bool BaseClientPrivate::connect()
         }
 #endif
 
+        // Every failure from here on must close the socket, or each failed connect leaks one,
+        // and on Windows release the WSAStartup above (SN-156 D23)
+        auto failClosed = [this]()
+        {
+            net_close(sockfd);
+#ifdef _WINDOWS
+            WSACleanup();
+#endif
+            return false;
+        };
+
         /* set the socket in non-blocking */
         //set socket nonblocking flag
 #ifdef _WINDOWS
@@ -198,15 +212,15 @@ bool BaseClientPrivate::connect()
         if (iResult != NO_ERROR)
         {
             IDLog("ioctlsocket failed with error: %ld\n", iResult);
-            return false;
+            return failClosed();
         }
 #else
         int flags = 0;
         if ((flags = fcntl(sockfd, F_GETFL, 0)) < 0)
-            return false;
+            return failClosed();
 
         if (fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0)
-            return false;
+            return failClosed();
 #endif
 
         //clear out descriptor sets for select
@@ -222,8 +236,7 @@ bool BaseClientPrivate::connect()
             if (errno != EINPROGRESS)
             {
                 perror("connect");
-                net_close(sockfd);
-                return false;
+                return failClosed();
             }
         }
 
@@ -232,7 +245,7 @@ bool BaseClientPrivate::connect()
         {
             //we are waiting for connect to complete now
             if ((ret = select(sockfd + 1, &rset, &wset, nullptr, &ts)) < 0)
-                return false;
+                return failClosed();
             //we had a timeout
             if (ret == 0)
             {
@@ -242,7 +255,7 @@ bool BaseClientPrivate::connect()
                 errno = ETIMEDOUT;
                 perror("select timeout");
 #endif
-                return false;
+                return failClosed();
             }
         }
 
@@ -255,18 +268,18 @@ bool BaseClientPrivate::connect()
             if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &error, &len) < 0)
             {
                 perror("getsockopt");
-                return false;
+                return failClosed();
             }
         }
         else
-            return false;
+            return failClosed();
 
         /* check if we had a socket error */
         if (error)
         {
             errno = error;
             perror("socket");
-            return false;
+            return failClosed();
         }
 #endif
 
@@ -277,7 +290,7 @@ bool BaseClientPrivate::connect()
         if (ret < 0)
         {
             IDLog("notify pipe: %s\n", strerror(errno));
-            return false;
+            return failClosed();
         }
 
         receiveFd = pipefd[0];
@@ -368,13 +381,8 @@ void BaseClientPrivate::listenINDI()
         }
     }
 
-    FD_ZERO(&rs);
-
-    FD_SET(sockfd, &rs);
     maxfd = std::max(maxfd, sockfd);
-
 #ifndef _WINDOWS
-    FD_SET(receiveFd, &rs);
     maxfd = std::max(maxfd, receiveFd);
 #endif
 
@@ -384,6 +392,14 @@ void BaseClientPrivate::listenINDI()
     /* read from server, exit if find all requested properties */
     while (!sAboutToClose)
     {
+        // select() leaves only the ready descriptors in the set, so rebuild it every pass; set
+        // once, the wake-up pipe was watched only until the socket first had data (SN-156 D23)
+        FD_ZERO(&rs);
+        FD_SET(sockfd, &rs);
+#ifndef _WINDOWS
+        FD_SET(receiveFd, &rs);
+#endif
+
         int n = select(maxfd + 1, &rs, nullptr, nullptr, nullptr);
 
         // Woken up by disconnectServer function.
