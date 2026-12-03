@@ -101,6 +101,10 @@ class BaseClientPrivate
         std::atomic_bool sConnected;
         std::atomic_bool sAboutToClose;
         std::mutex sSocketBusy;
+        // Guards cDevices and the devices in it (SN-156 D19). Taken before sSocketBusy, never
+        // after it: a send under this lock takes sSocketBusy, so nothing may hold sSocketBusy
+        // and then wait for this.
+        std::recursive_mutex devicesMutex;
         std::condition_variable sSocketChanged;
         int sExitCode;
         bool verbose;

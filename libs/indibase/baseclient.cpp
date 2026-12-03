@@ -396,7 +396,10 @@ void BaseClientPrivate::listenINDI()
     maxfd = std::max(maxfd, receiveFd);
 #endif
 
-    clear();
+    {
+        std::lock_guard<std::recursive_mutex> devicesLocker(devicesMutex);
+        clear();
+    }
     LilXML *lillp = newLilXML();
 
     /* read from server, exit if find all requested properties */
@@ -463,7 +466,12 @@ void BaseClientPrivate::listenINDI()
                 if (verbose)
                     prXMLEle(stderr, root, 0);
 
-                int err_code = dispatchCommand(root, msg);
+                int err_code;
+                {
+                    // Devices are created, edited and deleted here (SN-156 D19)
+                    std::lock_guard<std::recursive_mutex> devicesLocker(devicesMutex);
+                    err_code = dispatchCommand(root, msg);
+                }
 
                 if (err_code < 0)
                 {
@@ -488,6 +496,13 @@ void BaseClientPrivate::listenINDI()
 
     int exit_code;
 
+    // Delete the devices before taking sSocketBusy, and before sConnected goes false so that a
+    // new connection cannot start a listener whose devices this would delete (SN-156 D19)
+    {
+        std::lock_guard<std::recursive_mutex> devicesLocker(devicesMutex);
+        clear();
+    }
+
     {
         std::lock_guard<std::mutex> locker(sSocketBusy);
 #ifdef _WINDOWS
@@ -506,32 +521,72 @@ void BaseClientPrivate::listenINDI()
         exit_code = sAboutToClose ? sExitCode : -1;
         sConnected = false;
 
-        clear();
         cDeviceNames.clear();
         sSocketChanged.notify_all();
     }
     parent->serverDisconnected(exit_code);
 }
 
+// SN-156: the caller's thread may give up on a send the server is not reading (setThreadSendStop)
+static thread_local std::function<bool()> tSendShouldStop;
+
+void INDI::BaseClient::setThreadSendStop(std::function<bool()> shouldStop)
+{
+    tSendShouldStop = std::move(shouldStop);
+}
+
+// Writes the whole message. The socket is non-blocking: when its buffer is full this waits in 10 ms
+// slices, without sSocketBusy, which the listener needs to tear down. Before SN-156 it retried at
+// once, forever, with the caller holding the devices lock the listener needs, and a short write
+// sent half a message.
+//
+// A message reaches here in fragments (userio_prints per piece), and the callers do not check what
+// a fragment sent. So a send that gives up disconnects even when this fragment sent nothing: an
+// earlier fragment of the message may have gone, and a later one must not follow it (Codex
+// re-review 2, 2). Once disconnecting, nothing more is sent (sAboutToClose).
 size_t BaseClientPrivate::sendData(const void *data, size_t size)
 {
-    int ret;
+    const char *bytes = static_cast<const char *>(data);
+    size_t sent = 0;
+    auto lastProgress = std::chrono::steady_clock::now();
 
-    do
+    while (sent < size)
     {
-        std::lock_guard<std::mutex> locker(sSocketBusy);
-        if (sConnected == false)
-            return 0;
-        ret = net_write(sockfd, data, size);
-    }
-    while(ret == -1 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK));
+        int ret, error;
+        {
+            std::lock_guard<std::mutex> locker(sSocketBusy);
+            if (sConnected == false || sAboutToClose)
+                return sent;
+            ret = net_write(sockfd, bytes + sent, size - sent);
+            error = errno;
+        }
 
-    if (ret < 0)
-    {
+        if (ret > 0)
+        {
+            sent += ret;
+            lastProgress = std::chrono::steady_clock::now();
+            continue;
+        }
+        if (ret == -1 && error == EINTR)
+            continue;
+        if (ret == -1 && (error == EAGAIN || error == EWOULDBLOCK))
+        {
+            bool stop = tSendShouldStop && tSendShouldStop();
+            bool stalled = std::chrono::steady_clock::now() - lastProgress > std::chrono::seconds(10);
+            if (stop || stalled)
+            {
+                disconnect(-1);
+                return sent;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+
         disconnect(-1);
+        return sent;
     }
 
-    return std::max(ret, 0);
+    return sent;
 }
 
 void BaseClientPrivate::sendString(const char *fmt, ...)
@@ -809,6 +864,7 @@ BLOBMode *INDI::BaseClientPrivate::findBLOBMode(const std::string &device, const
 
 void BaseClientPrivate::setDriverConnection(bool status, const char *deviceName)
 {
+    std::lock_guard<std::recursive_mutex> devicesLocker(devicesMutex);
     INDI::BaseDevice *drv = parent->getDevice(deviceName);
 
     if (!drv)
@@ -919,10 +975,19 @@ void INDI::BaseClient::serverDisconnected(int exit_code)
     INDI_UNUSED(exit_code);
 }
 
+// Not connected once a disconnect has begun, though the listener has yet to clear sConnected: a
+// send that gave up disconnects from the caller's thread, which may hold the devices lock the
+// listener needs to finish (Codex re-review 2, 3)
 bool INDI::BaseClient::isServerConnected() const
 {
     D_PTR(const BaseClient);
-    return d->sConnected;
+    return d->sConnected && !d->sAboutToClose;
+}
+
+bool INDI::BaseClient::isServerClosing() const
+{
+    D_PTR(const BaseClient);
+    return d->sConnected && d->sAboutToClose;
 }
 
 void INDI::BaseClient::connectDevice(const char *deviceName)
@@ -937,9 +1002,16 @@ void INDI::BaseClient::disconnectDevice(const char *deviceName)
     d->setDriverConnection(false, deviceName);
 }
 
+std::unique_lock<std::recursive_mutex> INDI::BaseClient::lockDevices()
+{
+    D_PTR(BaseClient);
+    return std::unique_lock<std::recursive_mutex>(d->devicesMutex);
+}
+
 INDI::BaseDevice *INDI::BaseClient::getDevice(const char *deviceName)
 {
     D_PTR(BaseClient);
+    std::lock_guard<std::recursive_mutex> devicesLocker(d->devicesMutex);
     for (auto &device : d->cDevices)
     {
         if (device->isDeviceNameMatch(deviceName))
@@ -981,6 +1053,7 @@ void INDI::BaseClient::sendNewText(ITextVectorProperty *tvp)
 void INDI::BaseClient::sendNewText(const char *deviceName, const char *propertyName, const char *elementName,
                                    const char *text)
 {
+    auto devicesLocker = lockDevices();
     INDI::BaseDevice *drv = getDevice(deviceName);
 
     if (!drv)
@@ -1011,6 +1084,7 @@ void INDI::BaseClient::sendNewNumber(INumberVectorProperty *nvp)
 void INDI::BaseClient::sendNewNumber(const char *deviceName, const char *propertyName, const char *elementName,
                                      double value)
 {
+    auto devicesLocker = lockDevices();
     INDI::BaseDevice *drv = getDevice(deviceName);
 
     if (!drv)
@@ -1040,6 +1114,7 @@ void INDI::BaseClient::sendNewSwitch(ISwitchVectorProperty *svp)
 
 void INDI::BaseClient::sendNewSwitch(const char *deviceName, const char *propertyName, const char *elementName)
 {
+    auto devicesLocker = lockDevices();
     INDI::BaseDevice *drv = getDevice(deviceName);
 
     if (!drv)
@@ -1135,6 +1210,7 @@ BLOBHandling INDI::BaseClient::getBLOBMode(const char *dev, const char *prop)
 bool INDI::BaseClient::getDevices(std::vector<INDI::BaseDevice *> &deviceList, uint16_t driverInterface )
 {
     D_PTR(BaseClient);
+    std::lock_guard<std::recursive_mutex> devicesLocker(d->devicesMutex);
     for (INDI::BaseDevice *device : d->cDevices)
     {
         if (device->getDriverInterface() & driverInterface)

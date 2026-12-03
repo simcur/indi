@@ -26,6 +26,8 @@
 #include <vector>
 
 #include <memory>
+#include <functional>
+#include <mutex>
 
 // #define MAXRBUF 2048 // #PS: defined in indibase.h
 
@@ -86,8 +88,13 @@ class INDI::BaseClient : public INDI::BaseMediator
          */
         bool disconnectServer(int exit_code = 0);
 
-        /** @brief Get status of the connection. */
+        /** @brief Get status of the connection. False once a disconnect has begun (SN-156). */
         bool isServerConnected() const;
+
+        /** @brief A disconnect has begun and the listener has not finished it (SN-156). Until it
+         *  has, connectServer() fails with "already connected": wait for this to go false first.
+         */
+        bool isServerClosing() const;
 
         /** @brief setConnectionTimeout Set connection timeout. By default it is 3 seconds.
          *  @param seconds seconds
@@ -140,12 +147,35 @@ class INDI::BaseClient : public INDI::BaseMediator
          */
         void disconnectDevice(const char *deviceName);
 
+        /** @brief Locks the client's list of devices against the listener thread (SN-156 D19).
+         *
+         *  The listener thread creates and deletes INDI::BaseDevice objects, and edits their
+         *  properties, as the server defines and deletes them. A device pointer from getDevice()
+         *  or getDevices(), and every property it owns, is valid only while the lock is held:
+         *  hold it across the lookup, the edit and the send, and release it before any wait.
+         *  The lock is recursive, and the client's own functions take it too.
+         */
+        std::unique_lock<std::recursive_mutex> lockDevices();
+
+        /** @brief Lets the calling thread's sends give up (SN-156).
+         *
+         *  A send waits while the socket's buffer is full (the server is not reading). While it
+         *  waits, it asks @a shouldStop, if set, every 10 ms; when that returns true the send gives
+         *  up, and if part of the message had gone out the connection is closed, since the stream
+         *  is then corrupt. A send that makes no progress for 10 s also closes the connection.
+         *  The setting is per thread; pass an empty function to clear it.
+         */
+        static void setThreadSendStop(std::function<bool()> shouldStop);
+
         /** @param deviceName Name of device to search for in the list of devices owned by INDI server,
          *  @returns If \e deviceName exists, it returns an instance of the device. Otherwise, it returns NULL.
+         *  @note The pointer is valid only while lockDevices() is held.
          */
         INDI::BaseDevice *getDevice(const char *deviceName);
 
-        /** @returns Returns a vector of all devices created in the client. */
+        /** @returns Returns a vector of all devices created in the client.
+         *  @note Read it, and use the devices in it, only while lockDevices() is held.
+         */
         const std::vector<INDI::BaseDevice *> &getDevices() const;
 
         /** @brief getDevices Returns list of devices that belong to a particular @ref INDI::BaseDevice::DRIVER_INTERFACE "DRIVER_INTERFACE" class.
