@@ -54,7 +54,13 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #define net_read read
+// A write to a server that has gone must fail with EPIPE, not raise SIGPIPE, whose default action
+// ends the process (SN-156 D11). Apple sockets also get SO_NOSIGPIPE at connect.
+#ifdef MSG_NOSIGNAL
+#define net_write(x,y,z) send(x,(const char *)(y),z,MSG_NOSIGNAL)
+#else
 #define net_write write
+#endif
 #define net_close close
 #endif
 
@@ -191,6 +197,10 @@ bool BaseClientPrivate::connect()
             perror("socket");
             return false;
         }
+#ifdef SO_NOSIGPIPE
+        int noSigPipe = 1;
+        setsockopt(sockfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
+#endif
 #endif
 
         // Every failure from here on must close the socket, or each failed connect leaks one,
