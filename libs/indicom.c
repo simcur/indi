@@ -94,7 +94,9 @@
 #include "indiuserio.h"
 
 #if defined(_MSC_VER)
+#if _MSC_VER < 1900	/* _snprintf does not terminate a truncated result (SN-156, as D21) */
 #define snprintf _snprintf
+#endif
 #pragma warning(push)
 ///@todo Introduce plattform indipendent safe functions as macros to fix this
 #pragma warning(disable : 4996)

@@ -65,7 +65,9 @@
 #endif
 
 #ifdef _MSC_VER
-# define snprintf _snprintf
+# if _MSC_VER < 1900	/* _snprintf does not terminate a truncated result (SN-156, as D21) */
+#  define snprintf _snprintf
+# endif
 #endif
 
 #define MAXINDIBUF 49152
@@ -217,7 +219,9 @@ bool BaseClientPrivate::connect()
         /* set the socket in non-blocking */
         //set socket nonblocking flag
 #ifdef _WINDOWS
-        u_long iMode = 0;
+        // 1 is non-blocking. This was 0, so on Windows the connect had no timeout and a send to a
+        // server that stopped reading blocked for good, deaf to setThreadSendStop (SN-156 2a)
+        u_long iMode = 1;
         iResult = ioctlsocket(sockfd, FIONBIO, &iMode);
         if (iResult != NO_ERROR)
         {
@@ -235,15 +239,20 @@ bool BaseClientPrivate::connect()
 
         //clear out descriptor sets for select
         //add socket to the descriptor sets
-        fd_set rset, wset;
+        fd_set rset, wset, eset;
         FD_ZERO(&rset);
         FD_SET(sockfd, &rset);
         wset = rset; //structure assignment okok
+        eset = rset; // Windows reports a refused connect here, and in neither of the others
 
         /* connect */
         if ((ret = ::connect(sockfd, (struct sockaddr *)&serv_addr, sizeof(serv_addr))) < 0)
         {
+#ifdef _WINDOWS
+            if (WSAGetLastError() != WSAEWOULDBLOCK)    // Winsock leaves errno alone (SN-156 2a)
+#else
             if (errno != EINPROGRESS)
+#endif
             {
                 perror("connect");
                 return failClosed();
@@ -254,7 +263,11 @@ bool BaseClientPrivate::connect()
         if (ret != 0)
         {
             //we are waiting for connect to complete now
+#ifdef _WINDOWS
+            if ((ret = select(0, &rset, &wset, &eset, &ts)) < 0)
+#else
             if ((ret = select(sockfd + 1, &rset, &wset, nullptr, &ts)) < 0)
+#endif
                 return failClosed();
             //we had a timeout
             if (ret == 0)
@@ -270,12 +283,21 @@ bool BaseClientPrivate::connect()
         }
 
         /* we had a positivite return so a descriptor is ready */
-#ifndef _WINDOWS
         int error     = 0;
         socklen_t len = sizeof(error);
+#ifdef _WINDOWS
+        // Before SN-156 2a nothing was checked here on Windows, so a refused connect counted as
+        // connected once the (blocking) connect had failed
+        if (ret != 0 && FD_ISSET(sockfd, &eset))
+            return failClosed();
+        if (ret == 0 || FD_ISSET(sockfd, &rset) || FD_ISSET(sockfd, &wset))
+        {
+            if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, (char *)&error, &len) < 0)
+#else
         if (FD_ISSET(sockfd, &rset) || FD_ISSET(sockfd, &wset))
         {
             if (getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &error, &len) < 0)
+#endif
             {
                 perror("getsockopt");
                 return failClosed();
@@ -287,11 +309,14 @@ bool BaseClientPrivate::connect()
         /* check if we had a socket error */
         if (error)
         {
+#ifdef _WINDOWS
+            IDLog("Socket error: %d\n", error);
+#else
             errno = error;
             perror("socket");
+#endif
             return failClosed();
         }
-#endif
 
 #ifndef _WINDOWS
         int pipefd[2];
@@ -558,7 +583,13 @@ size_t BaseClientPrivate::sendData(const void *data, size_t size)
             if (sConnected == false || sAboutToClose)
                 return sent;
             ret = net_write(sockfd, bytes + sent, size - sent);
+#ifdef _WINDOWS
+            // Winsock reports through WSAGetLastError(), not errno (SN-156 2a)
+            int wsaError = WSAGetLastError();
+            error = wsaError == WSAEWOULDBLOCK ? EWOULDBLOCK : wsaError == WSAEINTR ? EINTR : wsaError;
+#else
             error = errno;
+#endif
         }
 
         if (ret > 0)
