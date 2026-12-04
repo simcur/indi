@@ -335,6 +335,8 @@ double time_ns()
     mach_port_deallocate(mach_task_self(), cclock);
     ts.tv_sec = mts.tv_sec;
     ts.tv_nsec = mts.tv_nsec;
+#elif defined(_MSC_VER) // no clock_gettime in the MSVC CRT (SN-156)
+    timespec_get(&ts, TIME_UTC);
 #else
 	clock_gettime(CLOCK_REALTIME, &ts);
 #endif

@@ -42,7 +42,7 @@ extern "C" {
 #include <malloc.h>
 
 typedef wchar_t locale_char_t;
-#define INDI_LOCALE(s) L#s
+#define INDI_LOCALE(s) L##s	// pastes L onto the literal: L"C" (SN-156)
 
 __inline static locale_char_t *indi_setlocale(int category, const locale_char_t *locale)
 {
