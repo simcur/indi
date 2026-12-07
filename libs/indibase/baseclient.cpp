@@ -34,6 +34,10 @@
 #include <algorithm>
 #include <chrono>
 #include <functional>
+#include <atomic>
+#include <condition_variable>
+#include <memory>
+#include <thread>
 #include <assert.h>
 
 #include "indiuserio.h"
@@ -53,6 +57,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #define net_read read
 // A write to a server that has gone must fail with EPIPE, not raise SIGPIPE, whose default action
 // ends the process (SN-156 D11). Apple sockets also get SO_NOSIGPIPE at connect.
@@ -140,10 +145,149 @@ void BaseClientPrivate::clear()
     // cDeviceNames.clear(); // #PS: missing?
 }
 
+// SN-156: the caller's thread may give up on a send the server is not reading, or on a connect
+// (setThreadSendStop)
+static thread_local std::function<bool()> tSendShouldStop;
+
+static bool threadShouldStop()
+{
+    return tSendShouldStop && tSendShouldStop();
+}
+
+// The host-name lookup tests put in place of the system's (setResolverForTests)
+static std::mutex sTestResolverMutex;
+
+// Lookups still running, including those their callers gave up on. A resolver that stalls would
+// otherwise gather one thread per attempt; past this many, a new lookup fails at once.
+static std::atomic<int> sLookupsRunning { 0 };
+static const int kMaxLookupsRunning = 8;
+static std::function<bool(const std::string &, uint32_t *)> sTestResolver;
+
+namespace
+{
+// What a lookup thread hands back. Shared, because a caller that gives up leaves the thread to
+// finish alone.
+struct HostLookup
+{
+    std::mutex mutex;
+    std::condition_variable finished;
+    bool done = false;
+    bool found = false;
+    uint32_t address = 0;    // IPv4, network order
+};
+}
+
+// Finds the IPv4 address of host, in network order. A system lookup cannot be cancelled, and
+// gethostbyname, used before SN-156 3.2, blocked the connect for as long as the resolver took; so
+// the lookup runs on a thread of its own, and this waits for it in slices, giving up at deadline
+// or when the calling thread's stop asks. A thread given up on finishes later and frees itself.
+static bool resolveIPv4(const std::string &host, std::chrono::steady_clock::time_point deadline, uint32_t *address)
+{
+    struct in_addr literal;
+    if (inet_pton(AF_INET, host.c_str(), &literal) == 1)
+    {
+        *address = literal.s_addr;
+        return true;
+    }
+
+    // An expired timeout fails a lookup by name whatever the scheduling (Codex 3.2a, 4)
+    if (std::chrono::steady_clock::now() >= deadline || threadShouldStop())
+        return false;
+    if (sLookupsRunning.fetch_add(1) >= kMaxLookupsRunning)
+    {
+        sLookupsRunning.fetch_sub(1);
+        IDLog("INDI::BaseClient::connectServer: too many host-name lookups still running\n");
+        return false;
+    }
+
+    std::function<bool(const std::string &, uint32_t *)> testResolver;
+    {
+        std::lock_guard<std::mutex> locker(sTestResolverMutex);
+        testResolver = sTestResolver;
+    }
+
+    auto lookup = std::make_shared<HostLookup>();
+    std::thread([lookup, host, testResolver]()
+    {
+        uint32_t found = 0;
+        bool ok = false;
+        if (testResolver)
+            ok = testResolver(host, &found);
+        else
+        {
+#ifdef _WINDOWS
+            // The caller's WSAStartup may be released before this finishes, so hold one of its own
+            WSADATA wsaData;
+            bool started = (WSAStartup(MAKEWORD(2, 2), &wsaData) == NO_ERROR);
+#endif
+            struct addrinfo hints;
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family   = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            struct addrinfo *results = nullptr;
+            if (getaddrinfo(host.c_str(), nullptr, &hints, &results) == 0 && results != nullptr)
+            {
+                found = ((struct sockaddr_in *)results->ai_addr)->sin_addr.s_addr;
+                ok    = true;
+            }
+            if (results != nullptr)
+                freeaddrinfo(results);
+#ifdef _WINDOWS
+            if (started)
+                WSACleanup();
+#endif
+        }
+        {
+            std::lock_guard<std::mutex> locker(lookup->mutex);
+            lookup->found   = ok;
+            lookup->address = found;
+            lookup->done    = true;
+            lookup->finished.notify_all();
+        }
+        sLookupsRunning.fetch_sub(1);
+    }).detach();
+
+    std::unique_lock<std::mutex> locker(lookup->mutex);
+    while (!lookup->done)
+    {
+        if (threadShouldStop())
+            return false;
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+            return false;
+        lookup->finished.wait_until(locker, std::min(deadline, now + std::chrono::milliseconds(20)));
+    }
+    // A stop that came as the lookup finished still wins (Codex 3.2a, 1)
+    if (threadShouldStop() || !lookup->found)
+        return false;
+    *address = lookup->address;
+    return true;
+}
+
 bool BaseClientPrivate::connect()
 {
+    return connect(std::chrono::seconds(timeout_sec) + std::chrono::microseconds(timeout_us));
+}
+
+bool BaseClientPrivate::connect(std::chrono::microseconds timeout)
+{
+    // The timeout covers the wait for the socket, the lookup and the connect together, and the
+    // calling thread's stop ends any of them (SN-156 3.2)
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     {
-        std::unique_lock<std::mutex> locker(sSocketBusy);
+        // Another thread may be connecting this client (clients are shared per server): wait for
+        // it in slices, rather than deaf to the stop until its connect ends (Codex 3.2a r3)
+        std::unique_lock<std::mutex> locker(sSocketBusy, std::defer_lock);
+        while (!locker.try_lock())
+        {
+            if (threadShouldStop() || std::chrono::steady_clock::now() >= deadline)
+                return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // The wait may have slept past the deadline, or been stopped, as the lock came free
+        // (Codex 3.2a r4)
+        if (threadShouldStop() || std::chrono::steady_clock::now() >= deadline)
+            return false;
         if (sConnected == true)
         {
             IDLog("INDI::BaseClient::connectServer: Already connected.\n");
@@ -162,19 +306,14 @@ bool BaseClientPrivate::connect()
         }
 #endif
 
-        struct timeval ts;
-        ts.tv_sec  = timeout_sec;
-        ts.tv_usec = timeout_us;
-
         struct sockaddr_in serv_addr;
-        struct hostent *hp;
         int ret = 0;
 
         /* lookup host address */
-        hp = gethostbyname(cServer.c_str());
-        if (!hp)
+        uint32_t hostAddress = 0;
+        if (!resolveIPv4(cServer, deadline, &hostAddress))
         {
-            perror("gethostbyname");
+            IDLog("INDI::BaseClient::connectServer: could not resolve %s\n", cServer.c_str());
 #ifdef _WINDOWS
             WSACleanup();
 #endif
@@ -184,7 +323,7 @@ bool BaseClientPrivate::connect()
         /* create a socket to the INDI server */
         (void)memset((char *)&serv_addr, 0, sizeof(serv_addr));
         serv_addr.sin_family      = AF_INET;
-        serv_addr.sin_addr.s_addr = ((struct in_addr *)(hp->h_addr_list[0]))->s_addr;
+        serv_addr.sin_addr.s_addr = hostAddress;
         serv_addr.sin_port        = htons(cPort);
 #ifdef _WINDOWS
         if ((sockfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)) == INVALID_SOCKET)
@@ -262,25 +401,48 @@ bool BaseClientPrivate::connect()
         /* If it is connected, continue, otherwise wait */
         if (ret != 0)
         {
-            //we are waiting for connect to complete now
-#ifdef _WINDOWS
-            if ((ret = select(0, &rset, &wset, &eset, &ts)) < 0)
-#else
-            if ((ret = select(sockfd + 1, &rset, &wset, nullptr, &ts)) < 0)
-#endif
-                return failClosed();
-            //we had a timeout
-            if (ret == 0)
+            // Wait for the connect in slices of at most 50 ms, so the calling thread's stop can end
+            // it; before SN-156 3.2 one select() waited out the whole timeout
+            for (;;)
             {
+                if (threadShouldStop())
+                {
+                    IDLog("INDI::BaseClient::connectServer: stopped\n");
+                    return failClosed();
+                }
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline)
+                {
+                    IDLog("INDI::BaseClient::connectServer: timed out\n");
+                    return failClosed();
+                }
+                long long left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count();
+                struct timeval ts;
+                ts.tv_sec  = 0;
+                ts.tv_usec = (long)std::min<long long>(left, 50000);
+
+                // select() leaves only the ready descriptors in the sets, so rebuild them each pass
+                FD_ZERO(&rset);
+                FD_SET(sockfd, &rset);
+                wset = rset;
+                eset = rset;
 #ifdef _WINDOWS
-                IDLog("select timeout\n");
+                ret = select(0, &rset, &wset, &eset, &ts);
 #else
-                errno = ETIMEDOUT;
-                perror("select timeout");
+                ret = select(sockfd + 1, &rset, &wset, nullptr, &ts);
+                if (ret < 0 && errno == EINTR)
+                    continue;
 #endif
-                return failClosed();
+                if (ret < 0)
+                    return failClosed();
+                if (ret > 0)
+                    break;
             }
         }
+
+        // A stop that came as the connect finished still wins (Codex 3.2a, 1)
+        if (threadShouldStop())
+            return failClosed();
 
         /* we had a positivite return so a descriptor is ready */
         int error     = 0;
@@ -551,9 +713,6 @@ void BaseClientPrivate::listenINDI()
     }
     parent->serverDisconnected(exit_code);
 }
-
-// SN-156: the caller's thread may give up on a send the server is not reading (setThreadSendStop)
-static thread_local std::function<bool()> tSendShouldStop;
 
 void INDI::BaseClient::setThreadSendStop(std::function<bool()> shouldStop)
 {
@@ -994,6 +1153,12 @@ bool INDI::BaseClient::connectServer()
     return d->connect();
 }
 
+bool INDI::BaseClient::connectServerWithin(uint32_t seconds, uint32_t microseconds)
+{
+    D_PTR(BaseClient);
+    return d->connect(std::chrono::seconds(seconds) + std::chrono::microseconds(microseconds));
+}
+
 bool INDI::BaseClient::disconnectServer(int exit_code)
 {
     D_PTR(BaseClient);
@@ -1249,4 +1414,9 @@ bool INDI::BaseClient::getDevices(std::vector<INDI::BaseDevice *> &deviceList, u
     }
 
     return (deviceList.size() > 0);
+}
+void INDI::BaseClient::setResolverForTests(std::function<bool(const std::string &, uint32_t *)> resolve)
+{
+    std::lock_guard<std::mutex> locker(sTestResolverMutex);
+    sTestResolver = std::move(resolve);
 }

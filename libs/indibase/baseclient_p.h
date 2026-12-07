@@ -6,6 +6,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <set>
 #include <thread>
@@ -40,6 +41,7 @@ class BaseClientPrivate
 
     public:
         bool connect();
+        bool connect(std::chrono::microseconds timeout);    // SN-156: the timeout of this call only
         bool disconnect(int exit_code);
 
         /** @brief Connect/Disconnect to INDI driver

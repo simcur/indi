@@ -80,6 +80,13 @@ class INDI::BaseClient : public INDI::BaseMediator
          */
         bool connectServer();
 
+        /** @brief Connects as connectServer() does, with a timeout for this call only (SN-156).
+         *
+         *  Clients may be shared between threads; setConnectionTimeout() then races with a connect
+         *  on another thread, and one caller's timeout governs another's connect.
+         */
+        bool connectServerWithin(uint32_t seconds, uint32_t microseconds);
+
         /** @brief Disconnect from INDI server.
          *
          *  Disconnects from INDI servers. Any devices previously created will be deleted and memory cleared.
@@ -164,8 +171,20 @@ class INDI::BaseClient : public INDI::BaseMediator
          *  up, and if part of the message had gone out the connection is closed, since the stream
          *  is then corrupt. A send that makes no progress for 10 s also closes the connection.
          *  The setting is per thread; pass an empty function to clear it.
+         *
+         *  It also ends a connectServer() made on that thread: the host-name lookup and the wait
+         *  for the connection both check it every few tens of milliseconds, as well as the
+         *  connection timeout, and the connect then fails.
          */
         static void setThreadSendStop(std::function<bool()> shouldStop);
+
+        /** @brief Replaces the host-name lookup, for tests only (SN-156).
+         *
+         *  @a resolve gets the host name and stores an IPv4 address in network order, returning
+         *  true, or returns false for a name it cannot resolve. It runs on a thread of its own, so
+         *  it may block. Pass an empty function to restore the system's lookup.
+         */
+        static void setResolverForTests(std::function<bool(const std::string &host, uint32_t *addressNetworkOrder)> resolve);
 
         /** @param deviceName Name of device to search for in the list of devices owned by INDI server,
          *  @returns If \e deviceName exists, it returns an instance of the device. Otherwise, it returns NULL.
