@@ -56,6 +56,7 @@ class BaseClientPrivate
 
     public:
         void listenINDI();
+        void listenINDIThenFinish();    // SN-156 3.2b: clears listenerRunning as its last act
         /** @brief clear Clear devices and blob modes */
         void clear();
 
@@ -102,6 +103,7 @@ class BaseClientPrivate
         uint32_t cPort;
         std::atomic_bool sConnected;
         std::atomic_bool sAboutToClose;
+        std::atomic_bool listenerRunning { false };    // SN-156 3.2b
         std::mutex sSocketBusy;
         // Guards cDevices and the devices in it (SN-156 D19). Taken before sSocketBusy, never
         // after it: a send under this lock takes sSocketBusy, so nothing may hold sSocketBusy

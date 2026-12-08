@@ -131,6 +131,17 @@ BaseClientPrivate::~BaseClientPrivate()
          *
          */
     }
+    locker.unlock();
+
+    // The listener calls back and clears listenerRunning after the socket has closed; freeing
+    // this before then would pull its state out from under it (SN-156 3.2b, Codex r3). The
+    // derived client's callbacks must still not outlive the derived object: delete a client only
+    // once isListenerRunning() is false.
+    auto listenerEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (listenerRunning && std::chrono::steady_clock::now() < listenerEnd)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    if (listenerRunning)
+        IDLog("BaseClient::~BaseClient: the listener has not finished.\n");
 }
 
 void BaseClientPrivate::clear()
@@ -278,16 +289,29 @@ bool BaseClientPrivate::connect(std::chrono::microseconds timeout)
         // Another thread may be connecting this client (clients are shared per server): wait for
         // it in slices, rather than deaf to the stop until its connect ends (Codex 3.2a r3)
         std::unique_lock<std::mutex> locker(sSocketBusy, std::defer_lock);
-        while (!locker.try_lock())
+        for (;;)
         {
+            while (!locker.try_lock())
+            {
+                if (threadShouldStop() || std::chrono::steady_clock::now() >= deadline)
+                    return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            // The wait may have slept past the deadline, or been stopped, as the lock came free
+            // (Codex 3.2a r4)
             if (threadShouldStop() || std::chrono::steady_clock::now() >= deadline)
                 return false;
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            // The last connection's listener has closed the socket but not yet finished: its
+            // serverDisconnected() would reach the new connection, and its end would clear
+            // listenerRunning under the new listener. Wait for it (Codex 3.2b r2).
+            if (!sConnected && listenerRunning)
+            {
+                locker.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            break;
         }
-        // The wait may have slept past the deadline, or been stopped, as the lock came free
-        // (Codex 3.2a r4)
-        if (threadShouldStop() || std::chrono::steady_clock::now() >= deadline)
-            return false;
         if (sConnected == true)
         {
             IDLog("INDI::BaseClient::connectServer: Already connected.\n");
@@ -497,11 +521,23 @@ bool BaseClientPrivate::connect(std::chrono::microseconds timeout)
         sConnected = true;
         sAboutToClose = false;
         sSocketChanged.notify_all();
-        std::thread(std::bind(&BaseClientPrivate::listenINDI, this)).detach();
     }
+    // serverConnected() runs before the listener starts, so the listener's callbacks, the
+    // definitions and serverDisconnected(), cannot run before it (SN-156 3.2b). A disconnect in
+    // between is seen by the listener, which then tears the connection down at once.
     parent->serverConnected();
+    listenerRunning = true;
+    std::thread(std::bind(&BaseClientPrivate::listenINDIThenFinish, this)).detach();
 
     return true;
+}
+
+// The listener's thread. Once listenerRunning is false the thread touches nothing of this client,
+// so the client may be deleted (SN-156 3.2b, isListenerRunning)
+void BaseClientPrivate::listenINDIThenFinish()
+{
+    listenINDI();
+    listenerRunning = false;
 }
 
 bool BaseClientPrivate::disconnect(int exit_code)
@@ -547,7 +583,8 @@ void BaseClientPrivate::listenINDI()
     XMLEle *root = nullptr;
     int inode = 0;
 
-    connect();
+    // Upstream called connect() here, which only ever found this connection already made
+    // (SN-156 3.2b: removed, since connect() now waits for a finishing listener)
 
     if (cDeviceNames.empty())
     {
@@ -1153,6 +1190,12 @@ bool INDI::BaseClient::connectServer()
     return d->connect();
 }
 
+bool INDI::BaseClient::isListenerRunning() const
+{
+    D_PTR(const BaseClient);
+    return d->listenerRunning;
+}
+
 bool INDI::BaseClient::connectServerWithin(uint32_t seconds, uint32_t microseconds)
 {
     D_PTR(BaseClient);
@@ -1183,7 +1226,8 @@ bool INDI::BaseClient::isServerConnected() const
 bool INDI::BaseClient::isServerClosing() const
 {
     D_PTR(const BaseClient);
-    return d->sConnected && d->sAboutToClose;
+    // Until the last connection's listener has finished, as connectServer() waits for (SN-156 3.2b)
+    return (d->sConnected && d->sAboutToClose) || (!d->sConnected && d->listenerRunning);
 }
 
 void INDI::BaseClient::connectDevice(const char *deviceName)

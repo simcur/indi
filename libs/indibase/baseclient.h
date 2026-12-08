@@ -98,10 +98,17 @@ class INDI::BaseClient : public INDI::BaseMediator
         /** @brief Get status of the connection. False once a disconnect has begun (SN-156). */
         bool isServerConnected() const;
 
-        /** @brief A disconnect has begun and the listener has not finished it (SN-156). Until it
-         *  has, connectServer() fails with "already connected": wait for this to go false first.
+        /** @brief A disconnect has begun and the listener has not finished it (SN-156). Until the
+         *  socket is closed, connectServer() fails with "already connected"; after that it waits,
+         *  within its timeout, for the listener's last callback. Wait for this to go false first.
          */
         bool isServerClosing() const;
+
+        /** @brief The thread that reads from the server is still running (SN-156). It is
+         *  detached; once this is false after a disconnect, it touches nothing of the client, and
+         *  only then may the client be deleted.
+         */
+        bool isListenerRunning() const;
 
         /** @brief setConnectionTimeout Set connection timeout. By default it is 3 seconds.
          *  @param seconds seconds
